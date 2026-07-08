@@ -150,7 +150,7 @@ mod tests {
         );
         assert!(matches!(
             body["status"].as_str(),
-            Some("pending" | "running" | "completed" | "failed")
+            Some("pending" | "running" | "completed" | "failed" | "dead_lettered")
         ));
 
         pool.shutdown().await;
@@ -204,7 +204,7 @@ mod tests {
         assert_eq!(status, StatusCode::ACCEPTED);
         let id = body["id"].as_str().expect("id should be a string");
 
-        let body = poll_task_status(app, id, "failed").await;
+        let body = poll_task_status(app, id, "dead_lettered").await;
         assert_eq!(body["error"]["kind"], "permanent");
         assert!(
             body["error"]["message"]

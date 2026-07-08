@@ -36,22 +36,33 @@ pub enum TaskSnapshot {
     Pending {
         id: TaskId,
         created_at: DateTime<Utc>,
+        retry_count: u32,
+        next_attempt_at: Option<DateTime<Utc>>,
     },
     Running {
         id: TaskId,
         worker_id: WorkerId,
         started_at: DateTime<Utc>,
         locked_until: DateTime<Utc>,
+        retry_count: u32,
     },
     Completed {
         id: TaskId,
         output: TaskOutput,
         finished_at: DateTime<Utc>,
+        retry_count: u32,
     },
     Failed {
         id: TaskId,
         error: HandlerError,
         failed_at: DateTime<Utc>,
+        retry_count: u32,
+    },
+    DeadLettered {
+        id: TaskId,
+        error: HandlerError,
+        failed_at: DateTime<Utc>,
+        retry_count: u32,
     },
 }
 
@@ -61,22 +72,33 @@ impl From<&AnyTask> for TaskSnapshot {
             AnyTask::Pending(task) => Self::Pending {
                 id: task.id,
                 created_at: task.state.created_at,
+                retry_count: task.state.retry_count,
+                next_attempt_at: task.state.next_attempt_at,
             },
             AnyTask::Running(task) => Self::Running {
                 id: task.id,
                 worker_id: task.state.worker_id,
                 started_at: task.state.started_at,
                 locked_until: task.state.locked_until,
+                retry_count: task.state.retry_count,
             },
             AnyTask::Completed(task) => Self::Completed {
                 id: task.id,
                 output: task.state.output.clone(),
                 finished_at: task.state.finished_at,
+                retry_count: task.state.retry_count,
             },
             AnyTask::Failed(task) => Self::Failed {
                 id: task.id,
                 error: task.state.error.clone(),
                 failed_at: task.state.failed_at,
+                retry_count: task.state.retry_count,
+            },
+            AnyTask::DeadLettered(task) => Self::DeadLettered {
+                id: task.id,
+                error: task.state.error.clone(),
+                failed_at: task.state.failed_at,
+                retry_count: task.state.retry_count,
             },
         }
     }

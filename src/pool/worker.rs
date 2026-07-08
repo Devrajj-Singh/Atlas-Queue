@@ -28,8 +28,15 @@ impl Worker {
                 let error = HandlerError::Permanent(format!(
                     "no handler registered for task type {task_type}"
                 ));
+                let retry_count = task.state.retry_count;
+                let max_retries = task.state.max_retries;
                 if result_tx
-                    .send(TaskResult::Failed { task, error })
+                    .send(TaskResult::Failed {
+                        task,
+                        error,
+                        retry_count,
+                        max_retries,
+                    })
                     .await
                     .is_err()
                 {
@@ -46,10 +53,21 @@ impl Worker {
 
             let result = match execution.await {
                 Ok(Ok(output)) => TaskResult::Completed { task, output },
-                Ok(Err(error)) => TaskResult::Failed { task, error },
+                Ok(Err(error)) => {
+                    let retry_count = task.state.retry_count;
+                    let max_retries = task.state.max_retries;
+                    TaskResult::Failed {
+                        task,
+                        error,
+                        retry_count,
+                        max_retries,
+                    }
+                }
                 Err(_) => TaskResult::Failed {
+                    retry_count: task.state.retry_count,
+                    max_retries: task.state.max_retries,
                     task,
-                    error: HandlerError::Permanent(format!(
+                    error: HandlerError::Transient(format!(
                         "handler panicked while worker {} was executing task type {task_type}",
                         self.id
                     )),

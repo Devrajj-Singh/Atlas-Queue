@@ -6,7 +6,9 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::engine::handler::{HandlerError, TaskOutput};
-use crate::engine::task::{AnyTask, Completed, Failed, Pending, Running, Task, TaskId, WorkerId};
+use crate::engine::task::{
+    AnyTask, Completed, DeadLettered, Failed, Pending, Running, Task, TaskId, WorkerId,
+};
 
 /// Postgres-backed task engine.
 ///
@@ -44,6 +46,9 @@ struct TaskRow {
     locked_until: Option<DateTime<Utc>>,
     finished_at: Option<DateTime<Utc>>,
     failed_at: Option<DateTime<Utc>>,
+    retry_count: i32,
+    max_retries: i32,
+    next_attempt_at: Option<DateTime<Utc>>,
 }
 
 impl Engine {
@@ -58,15 +63,19 @@ impl Engine {
         &self,
         task_type: impl Into<String> + Send,
         payload: Value,
+        max_retries: u32,
     ) -> Result<TaskId, EngineError> {
         let id = TaskId::new();
 
-        sqlx::query("INSERT INTO tasks (id, task_type, payload) VALUES ($1, $2, $3)")
-            .bind(id.as_uuid())
-            .bind(task_type.into())
-            .bind(payload)
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "INSERT INTO tasks (id, task_type, payload, max_retries) VALUES ($1, $2, $3, $4)",
+        )
+        .bind(id.as_uuid())
+        .bind(task_type.into())
+        .bind(payload)
+        .bind(i32::try_from(max_retries).unwrap_or(i32::MAX))
+        .execute(&self.pool)
+        .await?;
 
         Ok(id)
     }
@@ -92,17 +101,20 @@ impl Engine {
             SET status = 'running',
                 worker_id = $1,
                 started_at = now(),
-                locked_until = now() + $2::interval
+                locked_until = now() + $2::interval,
+                next_attempt_at = NULL
             WHERE id = (
                 SELECT id FROM tasks
-                WHERE status = 'pending'
+                WHERE (status = 'pending'
+                       AND (next_attempt_at IS NULL OR next_attempt_at <= now()))
                    OR (status = 'running' AND locked_until < now())
                 ORDER BY created_at ASC
                 FOR UPDATE SKIP LOCKED
                 LIMIT 1
             )
             RETURNING id, task_type, payload, status, worker_id, output, error,
-                      created_at, started_at, locked_until, finished_at, failed_at
+                      created_at, started_at, locked_until, finished_at, failed_at,
+                      retry_count, max_retries, next_attempt_at
             "#,
         )
         .bind(worker_id.as_uuid())
@@ -127,7 +139,9 @@ impl Engine {
             UPDATE tasks
             SET status = 'completed',
                 output = $2,
-                finished_at = now()
+                finished_at = now(),
+                worker_id = NULL,
+                locked_until = NULL
             WHERE id = $1
             "#,
         )
@@ -153,7 +167,64 @@ impl Engine {
             UPDATE tasks
             SET status = 'failed',
                 error = $2,
-                failed_at = now()
+                failed_at = now(),
+                worker_id = NULL,
+                locked_until = NULL
+            WHERE id = $1
+            "#,
+        )
+        .bind(id.as_uuid())
+        .bind(error)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(id)
+    }
+
+    pub async fn mark_for_retry(
+        &self,
+        task: Task<Running>,
+        next_attempt_at: DateTime<Utc>,
+    ) -> Result<TaskId, EngineError> {
+        let id = task.id;
+
+        sqlx::query(
+            r#"
+            UPDATE tasks
+            SET status = 'pending',
+                retry_count = retry_count + 1,
+                next_attempt_at = $2,
+                worker_id = NULL,
+                started_at = NULL,
+                locked_until = NULL
+            WHERE id = $1
+            "#,
+        )
+        .bind(id.as_uuid())
+        .bind(next_attempt_at)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(id)
+    }
+
+    pub async fn dead_letter(
+        &self,
+        task: Task<Running>,
+        error: HandlerError,
+    ) -> Result<TaskId, EngineError> {
+        let id = task.id;
+        let error =
+            serde_json::to_value(error).expect("HandlerError serialization should not fail");
+
+        sqlx::query(
+            r#"
+            UPDATE tasks
+            SET status = 'dead_lettered',
+                error = $2,
+                failed_at = now(),
+                worker_id = NULL,
+                locked_until = NULL
             WHERE id = $1
             "#,
         )
@@ -189,7 +260,8 @@ impl Engine {
         let row = sqlx::query_as::<_, TaskRow>(
             r#"
             SELECT id, task_type, payload, status, worker_id, output, error,
-                   created_at, started_at, locked_until, finished_at, failed_at
+                   created_at, started_at, locked_until, finished_at, failed_at,
+                   retry_count, max_retries, next_attempt_at
             FROM tasks
             WHERE id = $1
             "#,
@@ -221,6 +293,8 @@ fn row_to_any_task(row: TaskRow) -> Result<AnyTask, EngineError> {
             payload: row.payload,
             state: Pending {
                 created_at: row.created_at,
+                retry_count: nonnegative_u32(row.retry_count, "retry_count")?,
+                next_attempt_at: row.next_attempt_at,
             },
         })),
         "running" => row_to_running(row).map(AnyTask::Running),
@@ -231,6 +305,7 @@ fn row_to_any_task(row: TaskRow) -> Result<AnyTask, EngineError> {
             state: Completed {
                 finished_at: required(row.finished_at, "finished_at")?,
                 output: TaskOutput(required(row.output, "output")?),
+                retry_count: nonnegative_u32(row.retry_count, "retry_count")?,
             },
         })),
         "failed" => Ok(AnyTask::Failed(Task {
@@ -240,6 +315,17 @@ fn row_to_any_task(row: TaskRow) -> Result<AnyTask, EngineError> {
             state: Failed {
                 failed_at: required(row.failed_at, "failed_at")?,
                 error: handler_error_from_value(required(row.error, "error")?),
+                retry_count: nonnegative_u32(row.retry_count, "retry_count")?,
+            },
+        })),
+        "dead_lettered" => Ok(AnyTask::DeadLettered(Task {
+            id: TaskId::from_uuid(row.id),
+            task_type: row.task_type,
+            payload: row.payload,
+            state: DeadLettered {
+                failed_at: required(row.failed_at, "failed_at")?,
+                error: handler_error_from_value(required(row.error, "error")?),
+                retry_count: nonnegative_u32(row.retry_count, "retry_count")?,
             },
         })),
         other => Err(EngineError::InvalidStatus(other.to_string())),
@@ -255,12 +341,20 @@ fn row_to_running(row: TaskRow) -> Result<Task<Running>, EngineError> {
             started_at: required(row.started_at, "started_at")?,
             worker_id: WorkerId::from_uuid(required(row.worker_id, "worker_id")?),
             locked_until: required(row.locked_until, "locked_until")?,
+            retry_count: nonnegative_u32(row.retry_count, "retry_count")?,
+            max_retries: nonnegative_u32(row.max_retries, "max_retries")?,
         },
     })
 }
 
 fn required<T>(value: Option<T>, column: &'static str) -> Result<T, EngineError> {
     value.ok_or_else(|| EngineError::InvalidStatus(format!("missing {column}")))
+}
+
+fn nonnegative_u32(value: i32, column: &'static str) -> Result<u32, EngineError> {
+    value
+        .try_into()
+        .map_err(|_| EngineError::InvalidStatus(format!("negative {column}")))
 }
 
 fn handler_error_from_value(value: Value) -> HandlerError {
@@ -300,7 +394,7 @@ mod tests {
     async fn submit_and_dequeue_marks_row_running(pool: PgPool) {
         let engine = engine(pool.clone());
         let id = engine
-            .submit("email.send", json!({ "to": "a@example.com" }))
+            .submit("email.send", json!({ "to": "a@example.com" }), 3)
             .await
             .expect("submit should succeed");
 
@@ -323,7 +417,7 @@ mod tests {
     async fn multi_worker_concurrent_dequeue_is_race_free(pool: PgPool) {
         let engine = engine(pool);
         let submitted =
-            join_all((0..20).map(|index| engine.submit("work", json!({ "index": index }))))
+            join_all((0..20).map(|index| engine.submit("work", json!({ "index": index }), 3)))
                 .await
                 .into_iter()
                 .collect::<Result<HashSet<_>, _>>()
@@ -361,7 +455,7 @@ mod tests {
     async fn lease_expiry_makes_running_task_reclaimable(pool: PgPool) {
         let engine = Engine::new(pool, Duration::from_millis(50));
         let id = engine
-            .submit("recover", json!({}))
+            .submit("recover", json!({}), 3)
             .await
             .expect("submit should succeed");
         let first = engine
@@ -385,11 +479,11 @@ mod tests {
     async fn completed_and_failed_tasks_are_not_reclaimed(pool: PgPool) {
         let engine = Engine::new(pool, Duration::from_millis(20));
         let completed_id = engine
-            .submit("done", json!({}))
+            .submit("done", json!({}), 3)
             .await
             .expect("submit should succeed");
         let failed_id = engine
-            .submit("bad", json!({}))
+            .submit("bad", json!({}), 3)
             .await
             .expect("submit should succeed");
 
@@ -437,7 +531,7 @@ mod tests {
         let engine = engine(pool);
 
         let running_id = engine
-            .submit("running", json!({}))
+            .submit("running", json!({}), 3)
             .await
             .expect("submit should succeed");
         let running = engine
@@ -452,7 +546,7 @@ mod tests {
         ));
 
         let completed_id = engine
-            .submit("completed", json!({}))
+            .submit("completed", json!({}), 3)
             .await
             .expect("submit should succeed");
         let completed = engine
@@ -473,7 +567,7 @@ mod tests {
         ));
 
         let failed_id = engine
-            .submit("failed", json!({}))
+            .submit("failed", json!({}), 3)
             .await
             .expect("submit should succeed");
         let failed = engine
@@ -491,7 +585,7 @@ mod tests {
         ));
 
         let pending_id = engine
-            .submit("pending", json!({}))
+            .submit("pending", json!({}), 3)
             .await
             .expect("submit should succeed");
         assert!(matches!(

@@ -42,6 +42,8 @@ pub enum TaskResult {
     Failed {
         task: Task<Running>,
         error: HandlerError,
+        retry_count: u32,
+        max_retries: u32,
     },
 }
 
@@ -119,14 +121,14 @@ impl WorkerPool {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
     use serde_json::{Value, json};
     use sqlx::PgPool;
     use tokio::time::{Duration, sleep, timeout};
 
     use super::*;
-    use crate::engine::handler::{HandlerError, TaskHandler, TaskOutput};
+    use crate::engine::handler::{HandlerError, RetryPolicy, TaskHandler, TaskOutput};
     use crate::engine::task::AnyTask;
 
     struct EchoHandler {
@@ -165,6 +167,79 @@ mod tests {
         completed: Arc<AtomicUsize>,
     }
 
+    struct AlwaysTransientHandler {
+        policy: RetryPolicy,
+    }
+
+    #[async_trait::async_trait]
+    impl TaskHandler for AlwaysTransientHandler {
+        type Payload = Value;
+
+        async fn execute(&self, _payload: Self::Payload) -> Result<TaskOutput, HandlerError> {
+            Err(HandlerError::Transient("try again later".into()))
+        }
+
+        fn retry_policy(&self) -> RetryPolicy {
+            self.policy.clone()
+        }
+    }
+
+    struct AlwaysPermanentHandler {
+        policy: RetryPolicy,
+    }
+
+    #[async_trait::async_trait]
+    impl TaskHandler for AlwaysPermanentHandler {
+        type Payload = Value;
+
+        async fn execute(&self, _payload: Self::Payload) -> Result<TaskOutput, HandlerError> {
+            Err(HandlerError::Permanent("not fixable".into()))
+        }
+
+        fn retry_policy(&self) -> RetryPolicy {
+            self.policy.clone()
+        }
+    }
+
+    struct FailOnceHandler {
+        attempts: Arc<AtomicU32>,
+        policy: RetryPolicy,
+    }
+
+    #[async_trait::async_trait]
+    impl TaskHandler for FailOnceHandler {
+        type Payload = Value;
+
+        async fn execute(&self, payload: Self::Payload) -> Result<TaskOutput, HandlerError> {
+            if self.attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                Err(HandlerError::Transient("first attempt failed".into()))
+            } else {
+                Ok(TaskOutput(payload))
+            }
+        }
+
+        fn retry_policy(&self) -> RetryPolicy {
+            self.policy.clone()
+        }
+    }
+
+    struct AlwaysPanicHandler {
+        policy: RetryPolicy,
+    }
+
+    #[async_trait::async_trait]
+    impl TaskHandler for AlwaysPanicHandler {
+        type Payload = Value;
+
+        async fn execute(&self, _payload: Self::Payload) -> Result<TaskOutput, HandlerError> {
+            panic!("intentional retry panic");
+        }
+
+        fn retry_policy(&self) -> RetryPolicy {
+            self.policy.clone()
+        }
+    }
+
     #[async_trait::async_trait]
     impl TaskHandler for SlowEchoHandler {
         type Payload = Value;
@@ -186,6 +261,32 @@ mod tests {
         .expect("expected worker pool to process tasks before timeout");
     }
 
+    async fn wait_for_task(
+        engine: &Engine,
+        id: crate::engine::task::TaskId,
+        predicate: impl Fn(&AnyTask) -> bool,
+    ) -> AnyTask {
+        timeout(Duration::from_secs(2), async {
+            loop {
+                let task = engine.get(id).await.expect("task should be stored");
+                if predicate(&task) {
+                    return task;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("expected task state before timeout")
+    }
+
+    fn retry_policy(max_attempts: u32, base_delay: Duration) -> RetryPolicy {
+        RetryPolicy {
+            max_attempts,
+            base_delay,
+            max_delay: base_delay,
+        }
+    }
+
     fn engine(pool: PgPool) -> Engine {
         Engine::new(pool, Duration::from_secs(30))
     }
@@ -202,7 +303,7 @@ mod tests {
         );
         let engine = engine(pool);
         let ids = futures::future::join_all(
-            (0..6).map(|index| engine.submit("echo", json!({ "index": index }))),
+            (0..6).map(|index| engine.submit("echo", json!({ "index": index }), 3)),
         )
         .await
         .into_iter()
@@ -243,11 +344,11 @@ mod tests {
         );
         let engine = engine(pool);
         let panic_id = engine
-            .submit("maybe-panic", json!({ "panic": true }))
+            .submit("maybe-panic", json!({ "panic": true }), 0)
             .await
             .expect("submit should succeed");
         let normal_id = engine
-            .submit("maybe-panic", json!({ "panic": false }))
+            .submit("maybe-panic", json!({ "panic": false }), 3)
             .await
             .expect("submit should succeed");
 
@@ -265,15 +366,15 @@ mod tests {
         sleep(Duration::from_millis(50)).await;
         pool.shutdown().await;
 
-        let AnyTask::Failed(task) = engine
+        let AnyTask::DeadLettered(task) = engine
             .get(panic_id)
             .await
             .expect("panic task should be stored")
         else {
-            panic!("panic task should fail");
+            panic!("panic task should dead-letter");
         };
         assert!(
-            matches!(&task.state.error, HandlerError::Permanent(message) if message.contains("panicked"))
+            matches!(&task.state.error, HandlerError::Transient(message) if message.contains("panicked"))
         );
         assert!(matches!(
             engine
@@ -289,7 +390,7 @@ mod tests {
         let registry = HandlerRegistry::new();
         let engine = engine(pool);
         let id = engine
-            .submit("missing", json!({}))
+            .submit("missing", json!({}), 0)
             .await
             .expect("submit should succeed");
 
@@ -306,8 +407,9 @@ mod tests {
         sleep(Duration::from_millis(50)).await;
         pool.shutdown().await;
 
-        let AnyTask::Failed(task) = engine.get(id).await.expect("task should be stored") else {
-            panic!("missing handler task should fail");
+        let AnyTask::DeadLettered(task) = engine.get(id).await.expect("task should be stored")
+        else {
+            panic!("missing handler task should dead-letter");
         };
         assert!(
             matches!(&task.state.error, HandlerError::Permanent(message) if message.contains("no handler registered"))
@@ -326,7 +428,7 @@ mod tests {
         );
         let engine = engine(pool);
         let ids = futures::future::join_all(
-            (0..8).map(|index| engine.submit("echo", json!({ "index": index }))),
+            (0..8).map(|index| engine.submit("echo", json!({ "index": index }), 3)),
         )
         .await
         .into_iter()
@@ -367,7 +469,7 @@ mod tests {
             );
             let engine = engine(pool);
             let ids = futures::future::join_all(
-                (0..5).map(|index| engine.submit("slow-echo", json!({ "index": index }))),
+                (0..5).map(|index| engine.submit("slow-echo", json!({ "index": index }), 3)),
             )
             .await
             .into_iter()
@@ -413,5 +515,225 @@ mod tests {
         timeout(Duration::from_secs(1), pool.shutdown())
             .await
             .expect("shutdown should return promptly with no pending work");
+    }
+
+    #[sqlx::test]
+    async fn transient_failure_retries_with_backoff(pool: PgPool) {
+        let mut registry = HandlerRegistry::new();
+        registry.register(
+            "transient",
+            AlwaysTransientHandler {
+                policy: retry_policy(3, Duration::from_millis(5)),
+            },
+        );
+        let engine = engine(pool);
+        let pool = WorkerPool::spawn(
+            engine.clone(),
+            registry,
+            WorkerPoolConfig {
+                worker_count: 1,
+                channel_capacity: 1,
+                control_channel_capacity: 8,
+            },
+        );
+        let id = pool
+            .handle()
+            .submit("transient".into(), json!({}))
+            .await
+            .expect("submit should succeed");
+
+        let task = wait_for_task(
+            &engine,
+            id,
+            |task| matches!(task, AnyTask::DeadLettered(task) if task.state.retry_count == 2),
+        )
+        .await;
+        pool.shutdown().await;
+
+        let AnyTask::DeadLettered(task) = task else {
+            panic!("task should dead-letter after retries");
+        };
+        assert!(matches!(task.state.error, HandlerError::Transient(_)));
+    }
+
+    #[sqlx::test]
+    async fn permanent_failure_dead_letters_immediately(pool: PgPool) {
+        let mut registry = HandlerRegistry::new();
+        registry.register(
+            "permanent",
+            AlwaysPermanentHandler {
+                policy: retry_policy(10, Duration::from_millis(1)),
+            },
+        );
+        let engine = engine(pool);
+        let pool = WorkerPool::spawn(
+            engine.clone(),
+            registry,
+            WorkerPoolConfig {
+                worker_count: 1,
+                channel_capacity: 1,
+                control_channel_capacity: 8,
+            },
+        );
+        let id = pool
+            .handle()
+            .submit("permanent".into(), json!({}))
+            .await
+            .expect("submit should succeed");
+
+        let task =
+            wait_for_task(&engine, id, |task| matches!(task, AnyTask::DeadLettered(_))).await;
+        pool.shutdown().await;
+
+        let AnyTask::DeadLettered(task) = task else {
+            panic!("task should dead-letter");
+        };
+        assert_eq!(task.state.retry_count, 0);
+        assert!(matches!(task.state.error, HandlerError::Permanent(_)));
+    }
+
+    #[sqlx::test]
+    async fn retry_budget_exhaustion_dead_letters(pool: PgPool) {
+        let mut registry = HandlerRegistry::new();
+        registry.register(
+            "exhaust",
+            AlwaysTransientHandler {
+                policy: retry_policy(2, Duration::from_millis(1)),
+            },
+        );
+        let engine = engine(pool);
+        let pool = WorkerPool::spawn(
+            engine.clone(),
+            registry,
+            WorkerPoolConfig {
+                worker_count: 1,
+                channel_capacity: 1,
+                control_channel_capacity: 8,
+            },
+        );
+        let id = pool
+            .handle()
+            .submit("exhaust".into(), json!({}))
+            .await
+            .expect("submit should succeed");
+
+        let task = wait_for_task(
+            &engine,
+            id,
+            |task| matches!(task, AnyTask::DeadLettered(task) if task.state.retry_count == 1),
+        )
+        .await;
+        pool.shutdown().await;
+
+        assert!(matches!(task, AnyTask::DeadLettered(_)));
+    }
+
+    #[sqlx::test]
+    async fn backoff_window_blocks_dequeue(pool: PgPool) {
+        let engine = engine(pool);
+        let id = engine
+            .submit("manual-transient", json!({}), 3)
+            .await
+            .expect("submit should succeed");
+        let running = engine
+            .next_pending(WorkerId::new())
+            .await
+            .expect("dequeue should query")
+            .expect("task should start");
+        let next_attempt_at = chrono::Utc::now() + chrono::Duration::seconds(60);
+
+        engine
+            .mark_for_retry(running, next_attempt_at)
+            .await
+            .expect("retry should be scheduled");
+
+        let AnyTask::Pending(task) = engine.get(id).await.expect("task should exist") else {
+            panic!("task should be pending retry");
+        };
+        assert_eq!(task.state.retry_count, 1);
+        assert!(task.state.next_attempt_at.is_some());
+        assert!(
+            engine
+                .next_pending(WorkerId::new())
+                .await
+                .expect("dequeue should query")
+                .is_none()
+        );
+    }
+
+    #[sqlx::test]
+    async fn panic_is_treated_as_transient(pool: PgPool) {
+        let mut registry = HandlerRegistry::new();
+        registry.register(
+            "panic-transient",
+            AlwaysPanicHandler {
+                policy: retry_policy(2, Duration::from_secs(60)),
+            },
+        );
+        let engine = engine(pool);
+        let pool = WorkerPool::spawn(
+            engine.clone(),
+            registry,
+            WorkerPoolConfig {
+                worker_count: 1,
+                channel_capacity: 1,
+                control_channel_capacity: 8,
+            },
+        );
+        let id = pool
+            .handle()
+            .submit("panic-transient".into(), json!({}))
+            .await
+            .expect("submit should succeed");
+
+        let task = wait_for_task(
+            &engine,
+            id,
+            |task| matches!(task, AnyTask::Pending(task) if task.state.retry_count == 1),
+        )
+        .await;
+        pool.shutdown().await;
+
+        let AnyTask::Pending(task) = task else {
+            panic!("panic should be scheduled for retry");
+        };
+        assert!(task.state.next_attempt_at.is_some());
+    }
+
+    #[sqlx::test]
+    async fn successful_retry_after_transient_failure(pool: PgPool) {
+        let attempts = Arc::new(AtomicU32::new(0));
+        let mut registry = HandlerRegistry::new();
+        registry.register(
+            "fail-once",
+            FailOnceHandler {
+                attempts: Arc::clone(&attempts),
+                policy: retry_policy(2, Duration::from_millis(1)),
+            },
+        );
+        let engine = engine(pool);
+        let pool = WorkerPool::spawn(
+            engine.clone(),
+            registry,
+            WorkerPoolConfig {
+                worker_count: 1,
+                channel_capacity: 1,
+                control_channel_capacity: 8,
+            },
+        );
+        let id = pool
+            .handle()
+            .submit("fail-once".into(), json!({ "ok": true }))
+            .await
+            .expect("submit should succeed");
+
+        let task = wait_for_task(&engine, id, |task| matches!(task, AnyTask::Completed(_))).await;
+        pool.shutdown().await;
+
+        let AnyTask::Completed(task) = task else {
+            panic!("task should complete");
+        };
+        assert_eq!(task.state.retry_count, 1);
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
     }
 }
