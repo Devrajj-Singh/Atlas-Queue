@@ -1,5 +1,8 @@
 use serde::de::DeserializeOwned;
 use serde::{Serialize, Serializer};
+use std::time::Duration;
+
+use rand::Rng;
 
 #[derive(Debug, thiserror::Error)]
 pub enum HandlerError {
@@ -57,6 +60,57 @@ impl Serialize for HandlerError {
 #[derive(Debug, Clone, Serialize)]
 pub struct TaskOutput(pub serde_json::Value);
 
+#[derive(Debug, Clone)]
+pub struct RetryPolicy {
+    /// Maximum number of attempts total, including the first attempt.
+    /// A value of 1 means "try once, never retry."
+    pub max_attempts: u32,
+    /// Base delay for exponential backoff.
+    pub base_delay: Duration,
+    /// Maximum deterministic delay cap.
+    pub max_delay: Duration,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_attempts: 4,
+            base_delay: Duration::from_secs(5),
+            max_delay: Duration::from_secs(3600),
+        }
+    }
+}
+
+impl RetryPolicy {
+    /// Calculates exponential backoff for `attempt` (0 = after first failure).
+    ///
+    /// The deterministic part is `min(base_delay * 2^attempt, max_delay)`.
+    /// Random jitter in `[0, base_delay)` is then added after that cap, so the
+    /// deterministic delay is capped but the total delay may exceed `max_delay`
+    /// by less than one base delay. Jitter prevents simultaneous failures from
+    /// retrying in lockstep against a recovering downstream service.
+    pub fn backoff_duration(&self, attempt: u32) -> Duration {
+        let multiplier = if attempt >= u32::BITS {
+            u32::MAX
+        } else {
+            1_u32 << attempt
+        };
+        let deterministic = self
+            .base_delay
+            .saturating_mul(multiplier)
+            .min(self.max_delay);
+        let base_nanos = self.base_delay.as_nanos();
+        let jitter = if base_nanos == 0 {
+            Duration::ZERO
+        } else {
+            let jitter_nanos = rand::thread_rng().gen_range(0..base_nanos);
+            Duration::from_nanos(jitter_nanos.min(u64::MAX as u128) as u64)
+        };
+
+        deterministic.saturating_add(jitter)
+    }
+}
+
 /// Type-safe handler API for implementors.
 ///
 /// `TaskHandler` lets each handler declare the concrete payload it expects,
@@ -68,6 +122,10 @@ pub trait TaskHandler: Send + Sync {
     type Payload: DeserializeOwned + Send;
 
     async fn execute(&self, payload: Self::Payload) -> Result<TaskOutput, HandlerError>;
+
+    fn retry_policy(&self) -> RetryPolicy {
+        RetryPolicy::default()
+    }
 }
 
 /// Dyn-compatible handler API used by the registry.
@@ -78,6 +136,8 @@ pub trait TaskHandler: Send + Sync {
 #[async_trait::async_trait]
 pub trait ErasedHandler: Send + Sync {
     async fn execute_erased(&self, payload: serde_json::Value) -> Result<TaskOutput, HandlerError>;
+
+    fn retry_policy_erased(&self) -> RetryPolicy;
 }
 
 #[async_trait::async_trait]
@@ -90,5 +150,9 @@ where
             .map_err(|error| HandlerError::InvalidPayload(error.to_string()))?;
 
         self.execute(payload).await
+    }
+
+    fn retry_policy_erased(&self) -> RetryPolicy {
+        self.retry_policy()
     }
 }

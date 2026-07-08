@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use chrono::Utc;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{self, Duration};
 
@@ -149,7 +150,12 @@ impl Dispatcher {
                 payload,
                 respond_to,
             } => {
-                let result = self.engine.submit(task_type, payload).await;
+                let max_retries = self
+                    .registry
+                    .retry_policy_for(&task_type)
+                    .map(|policy| policy.max_attempts.saturating_sub(1))
+                    .unwrap_or(0);
+                let result = self.engine.submit(task_type, payload, max_retries).await;
                 let _ = respond_to.send(result);
             }
             ControlRequest::GetStatus { id, respond_to } => {
@@ -173,10 +179,41 @@ impl Dispatcher {
                     tracing::error!(%error, %task_id, "failed to mark task completed");
                 }
             }
-            TaskResult::Failed { task, error } => {
+            TaskResult::Failed {
+                task,
+                error,
+                retry_count,
+                max_retries,
+            } => {
                 let task_id = task.id;
-                if let Err(error) = self.engine.mark_failed(task, error).await {
-                    tracing::error!(%error, %task_id, "failed to mark task failed");
+                if !matches!(&error, HandlerError::Transient(_)) {
+                    if let Err(error) = self.engine.dead_letter(task, error).await {
+                        tracing::error!(%error, %task_id, "failed to dead-letter permanent task failure");
+                    }
+                    return;
+                }
+
+                if retry_count >= max_retries {
+                    if let Err(error) = self.engine.dead_letter(task, error).await {
+                        tracing::error!(%error, %task_id, "failed to dead-letter exhausted task");
+                    }
+                    return;
+                }
+
+                let policy = self
+                    .registry
+                    .retry_policy_for(&task.task_type)
+                    .unwrap_or_default();
+                let backoff = policy.backoff_duration(retry_count);
+                let Ok(chrono_backoff) = chrono::Duration::from_std(backoff) else {
+                    if let Err(error) = self.engine.dead_letter(task, error).await {
+                        tracing::error!(%error, %task_id, "failed to dead-letter task with invalid backoff");
+                    }
+                    return;
+                };
+                let next_attempt_at = Utc::now() + chrono_backoff;
+                if let Err(error) = self.engine.mark_for_retry(task, next_attempt_at).await {
+                    tracing::error!(%error, %task_id, "failed to schedule task retry");
                 }
             }
         }

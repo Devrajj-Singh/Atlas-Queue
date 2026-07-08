@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::engine::handler::{ErasedHandler, TaskHandler};
+use crate::engine::handler::{ErasedHandler, RetryPolicy, TaskHandler};
 
 #[derive(Default)]
 pub struct HandlerRegistry {
@@ -22,6 +22,12 @@ impl HandlerRegistry {
 
     pub fn get(&self, task_type: &str) -> Option<Arc<dyn ErasedHandler>> {
         self.handlers.get(task_type).cloned()
+    }
+
+    pub fn retry_policy_for(&self, task_type: &str) -> Option<RetryPolicy> {
+        self.handlers
+            .get(task_type)
+            .map(|handler| handler.retry_policy_erased())
     }
 }
 

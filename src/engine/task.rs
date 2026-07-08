@@ -78,6 +78,8 @@ impl fmt::Display for WorkerId {
 #[derive(Debug)]
 pub struct Pending {
     pub created_at: DateTime<Utc>,
+    pub retry_count: u32,
+    pub next_attempt_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug)]
@@ -85,18 +87,29 @@ pub struct Running {
     pub started_at: DateTime<Utc>,
     pub worker_id: WorkerId,
     pub locked_until: DateTime<Utc>,
+    pub retry_count: u32,
+    pub max_retries: u32,
 }
 
 #[derive(Debug)]
 pub struct Completed {
     pub finished_at: DateTime<Utc>,
     pub output: TaskOutput,
+    pub retry_count: u32,
 }
 
 #[derive(Debug)]
 pub struct Failed {
     pub failed_at: DateTime<Utc>,
     pub error: HandlerError,
+    pub retry_count: u32,
+}
+
+#[derive(Debug)]
+pub struct DeadLettered {
+    pub failed_at: DateTime<Utc>,
+    pub error: HandlerError,
+    pub retry_count: u32,
 }
 
 #[derive(Debug)]
@@ -115,6 +128,8 @@ impl Task<Pending> {
             payload,
             state: Pending {
                 created_at: Utc::now(),
+                retry_count: 0,
+                next_attempt_at: None,
             },
         }
     }
@@ -128,6 +143,8 @@ impl Task<Pending> {
                 started_at: Utc::now(),
                 worker_id,
                 locked_until: Utc::now(),
+                retry_count: self.state.retry_count,
+                max_retries: 0,
             },
         }
     }
@@ -142,6 +159,7 @@ impl Task<Running> {
             state: Completed {
                 finished_at: Utc::now(),
                 output,
+                retry_count: self.state.retry_count,
             },
         }
     }
@@ -154,6 +172,7 @@ impl Task<Running> {
             state: Failed {
                 failed_at: Utc::now(),
                 error,
+                retry_count: self.state.retry_count,
             },
         }
     }
@@ -165,6 +184,8 @@ impl Task<Running> {
             payload: self.payload,
             state: Pending {
                 created_at: Utc::now(),
+                retry_count: self.state.retry_count,
+                next_attempt_at: None,
             },
         }
     }
@@ -176,6 +197,7 @@ pub enum AnyTask {
     Running(Task<Running>),
     Completed(Task<Completed>),
     Failed(Task<Failed>),
+    DeadLettered(Task<DeadLettered>),
 }
 
 impl AnyTask {
@@ -185,6 +207,7 @@ impl AnyTask {
             Self::Running(task) => task.id,
             Self::Completed(task) => task.id,
             Self::Failed(task) => task.id,
+            Self::DeadLettered(task) => task.id,
         }
     }
 }
