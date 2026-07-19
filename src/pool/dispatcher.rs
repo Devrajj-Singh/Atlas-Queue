@@ -148,6 +148,7 @@ impl Dispatcher {
             ControlRequest::Submit {
                 task_type,
                 payload,
+                priority,
                 respond_to,
             } => {
                 let max_retries = self
@@ -155,7 +156,10 @@ impl Dispatcher {
                     .retry_policy_for(&task_type)
                     .map(|policy| policy.max_attempts.saturating_sub(1))
                     .unwrap_or(0);
-                let result = self.engine.submit(task_type, payload, max_retries).await;
+                let result = self
+                    .engine
+                    .submit(task_type, payload, max_retries, priority)
+                    .await;
                 let _ = respond_to.send(result);
             }
             ControlRequest::GetStatus { id, respond_to } => {

@@ -5,6 +5,7 @@ use axum::response::{IntoResponse, Response};
 
 use crate::api::dto::{ErrorResponse, SubmitTaskRequest, SubmitTaskResponse};
 use crate::api::routes::AppState;
+use crate::engine::TaskPriority;
 use crate::engine::core::EngineError;
 use crate::engine::task::TaskId;
 use crate::pool::control::{DispatcherUnavailable, GetStatusError, TaskSnapshot};
@@ -66,9 +67,10 @@ pub async fn submit_task(
     State(state): State<AppState>,
     Json(request): Json<SubmitTaskRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
+    let priority = request.priority.unwrap_or(TaskPriority::Normal);
     let id = state
         .dispatcher
-        .submit(request.task_type, request.payload)
+        .submit(request.task_type, request.payload, priority)
         .await?;
 
     Ok((StatusCode::ACCEPTED, Json(SubmitTaskResponse { id })))
