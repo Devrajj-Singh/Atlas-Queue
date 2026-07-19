@@ -1,11 +1,13 @@
 use serde::{Deserialize, Serialize};
 
+use crate::engine::TaskPriority;
 use crate::engine::task::TaskId;
 
 #[derive(Debug, Deserialize)]
 pub struct SubmitTaskRequest {
     pub task_type: String,
     pub payload: serde_json::Value,
+    pub priority: Option<TaskPriority>,
 }
 
 #[derive(Debug, Serialize)]

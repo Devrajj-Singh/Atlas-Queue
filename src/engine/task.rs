@@ -6,6 +6,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use crate::engine::handler::{HandlerError, TaskOutput};
+use crate::engine::priority::TaskPriority;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(transparent)]
@@ -117,15 +118,22 @@ pub struct Task<S> {
     pub id: TaskId,
     pub task_type: String,
     pub payload: serde_json::Value,
+    pub priority: TaskPriority,
     pub state: S,
 }
 
 impl Task<Pending> {
-    pub fn new(id: TaskId, task_type: impl Into<String>, payload: serde_json::Value) -> Self {
+    pub fn new(
+        id: TaskId,
+        task_type: impl Into<String>,
+        payload: serde_json::Value,
+        priority: TaskPriority,
+    ) -> Self {
         Self {
             id,
             task_type: task_type.into(),
             payload,
+            priority,
             state: Pending {
                 created_at: Utc::now(),
                 retry_count: 0,
@@ -139,6 +147,7 @@ impl Task<Pending> {
             id: self.id,
             task_type: self.task_type,
             payload: self.payload,
+            priority: self.priority,
             state: Running {
                 started_at: Utc::now(),
                 worker_id,
@@ -156,6 +165,7 @@ impl Task<Running> {
             id: self.id,
             task_type: self.task_type,
             payload: self.payload,
+            priority: self.priority,
             state: Completed {
                 finished_at: Utc::now(),
                 output,
@@ -169,6 +179,7 @@ impl Task<Running> {
             id: self.id,
             task_type: self.task_type,
             payload: self.payload,
+            priority: self.priority,
             state: Failed {
                 failed_at: Utc::now(),
                 error,
@@ -182,6 +193,7 @@ impl Task<Running> {
             id: self.id,
             task_type: self.task_type,
             payload: self.payload,
+            priority: self.priority,
             state: Pending {
                 created_at: Utc::now(),
                 retry_count: self.state.retry_count,
@@ -215,6 +227,7 @@ impl AnyTask {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::TaskPriority;
     use serde_json::json;
 
     #[test]
@@ -223,6 +236,7 @@ mod tests {
             TaskId::new(),
             "email.send",
             json!({ "to": "a@example.com" }),
+            TaskPriority::Normal,
         );
 
         // COMPILE ERROR: Task<Pending> has no complete method; only Task<Running> can complete.
@@ -236,7 +250,12 @@ mod tests {
 
     #[test]
     fn running_task_can_be_requeued_to_pending() {
-        let task = Task::new(TaskId::new(), "reports.generate", json!({ "id": 42 }));
+        let task = Task::new(
+            TaskId::new(),
+            "reports.generate",
+            json!({ "id": 42 }),
+            TaskPriority::Normal,
+        );
         let task_id = task.id;
 
         let pending = task.start(WorkerId::new()).requeue();

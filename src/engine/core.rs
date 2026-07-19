@@ -6,6 +6,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::engine::handler::{HandlerError, TaskOutput};
+use crate::engine::priority::TaskPriority;
 use crate::engine::task::{
     AnyTask, Completed, DeadLettered, Failed, Pending, Running, Task, TaskId, WorkerId,
 };
@@ -38,6 +39,7 @@ struct TaskRow {
     task_type: String,
     payload: Value,
     status: String,
+    priority: i16,
     worker_id: Option<Uuid>,
     output: Option<Value>,
     error: Option<Value>,
@@ -64,16 +66,18 @@ impl Engine {
         task_type: impl Into<String> + Send,
         payload: Value,
         max_retries: u32,
+        priority: TaskPriority,
     ) -> Result<TaskId, EngineError> {
         let id = TaskId::new();
 
         sqlx::query(
-            "INSERT INTO tasks (id, task_type, payload, max_retries) VALUES ($1, $2, $3, $4)",
+            "INSERT INTO tasks (id, task_type, payload, max_retries, priority) VALUES ($1, $2, $3, $4, $5)",
         )
         .bind(id.as_uuid())
         .bind(task_type.into())
         .bind(payload)
         .bind(i32::try_from(max_retries).unwrap_or(i32::MAX))
+        .bind(priority.as_i16())
         .execute(&self.pool)
         .await?;
 
@@ -89,7 +93,8 @@ impl Engine {
     /// becomes claimable again after its lease expires. The outer `UPDATE ...
     /// RETURNING` keeps "select" and "mark running" as one atomic statement, so
     /// there is no interleaving window between finding and claiming a row.
-    /// Ordering by `created_at` preserves Phase 1 FIFO behavior in SQL.
+    /// Ordering by `priority DESC, created_at ASC` dequeues higher-priority
+    /// tasks first, falling back to FIFO within the same priority level.
     pub async fn next_pending(
         &self,
         worker_id: WorkerId,
@@ -108,11 +113,11 @@ impl Engine {
                 WHERE (status = 'pending'
                        AND (next_attempt_at IS NULL OR next_attempt_at <= now()))
                    OR (status = 'running' AND locked_until < now())
-                ORDER BY created_at ASC
+                 ORDER BY priority DESC, created_at ASC
                 FOR UPDATE SKIP LOCKED
                 LIMIT 1
             )
-            RETURNING id, task_type, payload, status, worker_id, output, error,
+            RETURNING id, task_type, payload, status, priority, worker_id, output, error,
                       created_at, started_at, locked_until, finished_at, failed_at,
                       retry_count, max_retries, next_attempt_at
             "#,
@@ -259,7 +264,7 @@ impl Engine {
     pub async fn get(&self, id: TaskId) -> Result<AnyTask, EngineError> {
         let row = sqlx::query_as::<_, TaskRow>(
             r#"
-            SELECT id, task_type, payload, status, worker_id, output, error,
+            SELECT id, task_type, payload, status, priority, worker_id, output, error,
                    created_at, started_at, locked_until, finished_at, failed_at,
                    retry_count, max_retries, next_attempt_at
             FROM tasks
@@ -286,11 +291,13 @@ fn interval_literal(duration: Duration) -> String {
 /// a runtime check: SQL rows carry `status` as data, so Rust must trust and
 /// validate that value before rebuilding the matching `AnyTask` variant.
 fn row_to_any_task(row: TaskRow) -> Result<AnyTask, EngineError> {
+    let priority = TaskPriority::from_i16(row.priority);
     match row.status.as_str() {
         "pending" => Ok(AnyTask::Pending(Task {
             id: TaskId::from_uuid(row.id),
             task_type: row.task_type,
             payload: row.payload,
+            priority,
             state: Pending {
                 created_at: row.created_at,
                 retry_count: nonnegative_u32(row.retry_count, "retry_count")?,
@@ -302,6 +309,7 @@ fn row_to_any_task(row: TaskRow) -> Result<AnyTask, EngineError> {
             id: TaskId::from_uuid(row.id),
             task_type: row.task_type,
             payload: row.payload,
+            priority,
             state: Completed {
                 finished_at: required(row.finished_at, "finished_at")?,
                 output: TaskOutput(required(row.output, "output")?),
@@ -312,6 +320,7 @@ fn row_to_any_task(row: TaskRow) -> Result<AnyTask, EngineError> {
             id: TaskId::from_uuid(row.id),
             task_type: row.task_type,
             payload: row.payload,
+            priority,
             state: Failed {
                 failed_at: required(row.failed_at, "failed_at")?,
                 error: handler_error_from_value(required(row.error, "error")?),
@@ -322,6 +331,7 @@ fn row_to_any_task(row: TaskRow) -> Result<AnyTask, EngineError> {
             id: TaskId::from_uuid(row.id),
             task_type: row.task_type,
             payload: row.payload,
+            priority,
             state: DeadLettered {
                 failed_at: required(row.failed_at, "failed_at")?,
                 error: handler_error_from_value(required(row.error, "error")?),
@@ -337,6 +347,7 @@ fn row_to_running(row: TaskRow) -> Result<Task<Running>, EngineError> {
         id: TaskId::from_uuid(row.id),
         task_type: row.task_type,
         payload: row.payload,
+        priority: TaskPriority::from_i16(row.priority),
         state: Running {
             started_at: required(row.started_at, "started_at")?,
             worker_id: WorkerId::from_uuid(required(row.worker_id, "worker_id")?),
@@ -385,6 +396,7 @@ mod tests {
     use tokio::time::{Duration, sleep};
 
     use super::*;
+    use crate::engine::TaskPriority;
 
     fn engine(pool: PgPool) -> Engine {
         Engine::new(pool, Duration::from_secs(30))
@@ -394,7 +406,12 @@ mod tests {
     async fn submit_and_dequeue_marks_row_running(pool: PgPool) {
         let engine = engine(pool.clone());
         let id = engine
-            .submit("email.send", json!({ "to": "a@example.com" }), 3)
+            .submit(
+                "email.send",
+                json!({ "to": "a@example.com" }),
+                3,
+                TaskPriority::Normal,
+            )
             .await
             .expect("submit should succeed");
 
@@ -416,12 +433,13 @@ mod tests {
     #[sqlx::test]
     async fn multi_worker_concurrent_dequeue_is_race_free(pool: PgPool) {
         let engine = engine(pool);
-        let submitted =
-            join_all((0..20).map(|index| engine.submit("work", json!({ "index": index }), 3)))
-                .await
-                .into_iter()
-                .collect::<Result<HashSet<_>, _>>()
-                .expect("submits should succeed");
+        let submitted = join_all((0..20).map(|index| {
+            engine.submit("work", json!({ "index": index }), 3, TaskPriority::Normal)
+        }))
+        .await
+        .into_iter()
+        .collect::<Result<HashSet<_>, _>>()
+        .expect("submits should succeed");
 
         let handles = (0..5)
             .map(|_| {
@@ -455,7 +473,7 @@ mod tests {
     async fn lease_expiry_makes_running_task_reclaimable(pool: PgPool) {
         let engine = Engine::new(pool, Duration::from_millis(50));
         let id = engine
-            .submit("recover", json!({}), 3)
+            .submit("recover", json!({}), 3, TaskPriority::Normal)
             .await
             .expect("submit should succeed");
         let first = engine
@@ -479,11 +497,11 @@ mod tests {
     async fn completed_and_failed_tasks_are_not_reclaimed(pool: PgPool) {
         let engine = Engine::new(pool, Duration::from_millis(20));
         let completed_id = engine
-            .submit("done", json!({}), 3)
+            .submit("done", json!({}), 3, TaskPriority::Normal)
             .await
             .expect("submit should succeed");
         let failed_id = engine
-            .submit("bad", json!({}), 3)
+            .submit("bad", json!({}), 3, TaskPriority::Normal)
             .await
             .expect("submit should succeed");
 
@@ -531,7 +549,7 @@ mod tests {
         let engine = engine(pool);
 
         let running_id = engine
-            .submit("running", json!({}), 3)
+            .submit("running", json!({}), 3, TaskPriority::Normal)
             .await
             .expect("submit should succeed");
         let running = engine
@@ -546,7 +564,7 @@ mod tests {
         ));
 
         let completed_id = engine
-            .submit("completed", json!({}), 3)
+            .submit("completed", json!({}), 3, TaskPriority::Normal)
             .await
             .expect("submit should succeed");
         let completed = engine
@@ -567,7 +585,7 @@ mod tests {
         ));
 
         let failed_id = engine
-            .submit("failed", json!({}), 3)
+            .submit("failed", json!({}), 3, TaskPriority::Normal)
             .await
             .expect("submit should succeed");
         let failed = engine
@@ -585,7 +603,7 @@ mod tests {
         ));
 
         let pending_id = engine
-            .submit("pending", json!({}), 3)
+            .submit("pending", json!({}), 3, TaskPriority::Normal)
             .await
             .expect("submit should succeed");
         assert!(matches!(
@@ -605,5 +623,203 @@ mod tests {
             .expect_err("missing task should fail");
 
         assert!(matches!(error, EngineError::NotFound(id) if id == missing));
+    }
+
+    // ── Priority scheduling tests ──────────────────────────────────────
+
+    #[test]
+    fn submit_defaults_to_normal_priority() {
+        assert_eq!(TaskPriority::default(), TaskPriority::Normal);
+    }
+
+    #[sqlx::test]
+    async fn high_priority_dequeued_before_normal(pool: PgPool) {
+        let engine = engine(pool);
+
+        let low_id = engine
+            .submit("work", json!({"n": 1}), 3, TaskPriority::Low)
+            .await
+            .expect("submit should succeed");
+        // Normal tasks submitted before the high one, so FIFO alone would
+        // pick normal first. Priority must override that order.
+        let normal_id = engine
+            .submit("work", json!({"n": 2}), 3, TaskPriority::Normal)
+            .await
+            .expect("submit should succeed");
+        let high_id = engine
+            .submit("work", json!({"n": 3}), 3, TaskPriority::High)
+            .await
+            .expect("submit should succeed");
+
+        let first = engine
+            .next_pending(WorkerId::new())
+            .await
+            .expect("dequeue should query")
+            .expect("high priority task should be first");
+        assert_eq!(first.id, high_id);
+
+        let second = engine
+            .next_pending(WorkerId::new())
+            .await
+            .expect("dequeue should query")
+            .expect("normal priority task should be second");
+        assert_eq!(second.id, normal_id);
+
+        let third = engine
+            .next_pending(WorkerId::new())
+            .await
+            .expect("dequeue should query")
+            .expect("low priority task should be third");
+        assert_eq!(third.id, low_id);
+    }
+
+    #[sqlx::test]
+    async fn fifo_within_same_priority(pool: PgPool) {
+        let engine = engine(pool);
+
+        // Submit sequentially to guarantee known creation order.
+        let id0 = engine
+            .submit("work", json!({"i": 0}), 3, TaskPriority::Normal)
+            .await
+            .expect("submit should succeed");
+        let id1 = engine
+            .submit("work", json!({"i": 1}), 3, TaskPriority::Normal)
+            .await
+            .expect("submit should succeed");
+        let id2 = engine
+            .submit("work", json!({"i": 2}), 3, TaskPriority::Normal)
+            .await
+            .expect("submit should succeed");
+
+        for expected_id in &[id0, id1, id2] {
+            let task = engine
+                .next_pending(WorkerId::new())
+                .await
+                .expect("dequeue should query")
+                .expect("task should be dequeued in FIFO order");
+            assert_eq!(task.id, *expected_id);
+        }
+
+        assert!(
+            engine
+                .next_pending(WorkerId::new())
+                .await
+                .expect("dequeue should query")
+                .is_none(),
+            "no more tasks should remain"
+        );
+    }
+
+    #[sqlx::test]
+    async fn low_priority_not_starved_by_dequeue_query_correctness(pool: PgPool) {
+        let engine = engine(pool);
+
+        let low_id = engine
+            .submit("work", json!({}), 3, TaskPriority::Low)
+            .await
+            .expect("submit should succeed");
+        // High-priority tasks submitted after low — the query must still
+        // return high first, then low.
+        let high_id_1 = engine
+            .submit("work", json!({"i": 1}), 3, TaskPriority::High)
+            .await
+            .expect("submit should succeed");
+        let high_id_2 = engine
+            .submit("work", json!({"i": 2}), 3, TaskPriority::High)
+            .await
+            .expect("submit should succeed");
+        let high_id_3 = engine
+            .submit("work", json!({"i": 3}), 3, TaskPriority::High)
+            .await
+            .expect("submit should succeed");
+
+        for expected_id in &[high_id_1, high_id_2, high_id_3] {
+            let task = engine
+                .next_pending(WorkerId::new())
+                .await
+                .expect("dequeue should query")
+                .expect("high-priority task should be dequeued");
+            assert_eq!(task.id, *expected_id);
+        }
+
+        let task = engine
+            .next_pending(WorkerId::new())
+            .await
+            .expect("dequeue should query")
+            .expect("low-priority task should eventually be dequeued");
+        assert_eq!(task.id, low_id);
+    }
+
+    #[sqlx::test]
+    async fn retry_retains_original_priority(pool: PgPool) {
+        let engine = engine(pool);
+
+        let id = engine
+            .submit("retry-me", json!({}), 3, TaskPriority::High)
+            .await
+            .expect("submit should succeed");
+
+        // First dequeue
+        let running = engine
+            .next_pending(WorkerId::new())
+            .await
+            .expect("dequeue should query")
+            .expect("task should start");
+        assert_eq!(running.id, id);
+        assert_eq!(running.priority, TaskPriority::High);
+
+        // Simulate transient failure → retry
+        let next_attempt_at = Utc::now();
+        engine
+            .mark_for_retry(running, next_attempt_at)
+            .await
+            .expect("retry should be scheduled");
+
+        // Second dequeue — priority must still be High
+        let rerun = engine
+            .next_pending(WorkerId::new())
+            .await
+            .expect("dequeue should query")
+            .expect("task should be re-dequeued");
+        assert_eq!(rerun.id, id);
+        assert_eq!(rerun.priority, TaskPriority::High);
+    }
+
+    #[sqlx::test]
+    async fn priority_survives_full_lifecycle_snapshot(pool: PgPool) {
+        let engine = engine(pool);
+
+        let id = engine
+            .submit("lifecycle", json!({"x": 1}), 3, TaskPriority::Low)
+            .await
+            .expect("submit should succeed");
+
+        // Pending snapshot
+        let AnyTask::Pending(pending) = engine.get(id).await.expect("task should exist") else {
+            panic!("expected pending");
+        };
+        assert_eq!(pending.priority, TaskPriority::Low);
+
+        // Running snapshot
+        let running = engine
+            .next_pending(WorkerId::new())
+            .await
+            .expect("dequeue should query")
+            .expect("task should start");
+        let AnyTask::Running(running_state) = engine.get(id).await.expect("task should exist")
+        else {
+            panic!("expected running");
+        };
+        assert_eq!(running_state.priority, TaskPriority::Low);
+
+        // Completed snapshot
+        engine
+            .mark_completed(running, TaskOutput(json!({"result": "ok"})))
+            .await
+            .expect("complete should succeed");
+        let AnyTask::Completed(completed) = engine.get(id).await.expect("task should exist") else {
+            panic!("expected completed");
+        };
+        assert_eq!(completed.priority, TaskPriority::Low);
     }
 }

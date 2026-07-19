@@ -7,5 +7,8 @@
 
 pub mod core;
 pub mod handler;
+pub mod priority;
 pub mod registry;
 pub mod task;
+
+pub use priority::TaskPriority;

@@ -128,6 +128,7 @@ mod tests {
     use tokio::time::{Duration, sleep, timeout};
 
     use super::*;
+    use crate::engine::TaskPriority;
     use crate::engine::handler::{HandlerError, RetryPolicy, TaskHandler, TaskOutput};
     use crate::engine::task::AnyTask;
 
@@ -302,9 +303,9 @@ mod tests {
             },
         );
         let engine = engine(pool);
-        let ids = futures::future::join_all(
-            (0..6).map(|index| engine.submit("echo", json!({ "index": index }), 3)),
-        )
+        let ids = futures::future::join_all((0..6).map(|index| {
+            engine.submit("echo", json!({ "index": index }), 3, TaskPriority::Normal)
+        }))
         .await
         .into_iter()
         .collect::<Result<Vec<_>, _>>()
@@ -344,11 +345,21 @@ mod tests {
         );
         let engine = engine(pool);
         let panic_id = engine
-            .submit("maybe-panic", json!({ "panic": true }), 0)
+            .submit(
+                "maybe-panic",
+                json!({ "panic": true }),
+                0,
+                TaskPriority::Normal,
+            )
             .await
             .expect("submit should succeed");
         let normal_id = engine
-            .submit("maybe-panic", json!({ "panic": false }), 3)
+            .submit(
+                "maybe-panic",
+                json!({ "panic": false }),
+                3,
+                TaskPriority::Normal,
+            )
             .await
             .expect("submit should succeed");
 
@@ -390,7 +401,7 @@ mod tests {
         let registry = HandlerRegistry::new();
         let engine = engine(pool);
         let id = engine
-            .submit("missing", json!({}), 0)
+            .submit("missing", json!({}), 0, TaskPriority::Normal)
             .await
             .expect("submit should succeed");
 
@@ -427,9 +438,9 @@ mod tests {
             },
         );
         let engine = engine(pool);
-        let ids = futures::future::join_all(
-            (0..8).map(|index| engine.submit("echo", json!({ "index": index }), 3)),
-        )
+        let ids = futures::future::join_all((0..8).map(|index| {
+            engine.submit("echo", json!({ "index": index }), 3, TaskPriority::Normal)
+        }))
         .await
         .into_iter()
         .collect::<Result<Vec<_>, _>>()
@@ -468,9 +479,14 @@ mod tests {
                 },
             );
             let engine = engine(pool);
-            let ids = futures::future::join_all(
-                (0..5).map(|index| engine.submit("slow-echo", json!({ "index": index }), 3)),
-            )
+            let ids = futures::future::join_all((0..5).map(|index| {
+                engine.submit(
+                    "slow-echo",
+                    json!({ "index": index }),
+                    3,
+                    TaskPriority::Normal,
+                )
+            }))
             .await
             .into_iter()
             .collect::<Result<Vec<_>, _>>()
@@ -538,7 +554,7 @@ mod tests {
         );
         let id = pool
             .handle()
-            .submit("transient".into(), json!({}))
+            .submit("transient".into(), json!({}), TaskPriority::Normal)
             .await
             .expect("submit should succeed");
 
@@ -577,7 +593,7 @@ mod tests {
         );
         let id = pool
             .handle()
-            .submit("permanent".into(), json!({}))
+            .submit("permanent".into(), json!({}), TaskPriority::Normal)
             .await
             .expect("submit should succeed");
 
@@ -613,7 +629,7 @@ mod tests {
         );
         let id = pool
             .handle()
-            .submit("exhaust".into(), json!({}))
+            .submit("exhaust".into(), json!({}), TaskPriority::Normal)
             .await
             .expect("submit should succeed");
 
@@ -632,7 +648,7 @@ mod tests {
     async fn backoff_window_blocks_dequeue(pool: PgPool) {
         let engine = engine(pool);
         let id = engine
-            .submit("manual-transient", json!({}), 3)
+            .submit("manual-transient", json!({}), 3, TaskPriority::Normal)
             .await
             .expect("submit should succeed");
         let running = engine
@@ -682,7 +698,7 @@ mod tests {
         );
         let id = pool
             .handle()
-            .submit("panic-transient".into(), json!({}))
+            .submit("panic-transient".into(), json!({}), TaskPriority::Normal)
             .await
             .expect("submit should succeed");
 
@@ -723,7 +739,11 @@ mod tests {
         );
         let id = pool
             .handle()
-            .submit("fail-once".into(), json!({ "ok": true }))
+            .submit(
+                "fail-once".into(),
+                json!({ "ok": true }),
+                TaskPriority::Normal,
+            )
             .await
             .expect("submit should succeed");
 
